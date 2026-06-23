@@ -12,7 +12,7 @@ fires returns; later stages do not run.
      holds directly in the graph (no traversal of SUBCLASS_OF*).
      -> verdict="supported", confidence=1.0
 
-  2. **Hierarchical entailment via [:SUBCLASS_OF*0..]** — for "type"
+  2. **Hierarchical entailment via [:SUBCLASS_OF*1..]** — for "type"
      claims, check whether `subject_id` reaches `object_id` along the
      SUBCLASS_OF chain (depth >=1; depth-0 is handled by Stage 1).
      -> verdict="entailed", confidence=0.7
@@ -80,62 +80,86 @@ def verify_claim(driver, claim: tuple[str, str, str]) -> Verdict:
     Verdict
         With the verdict label, an evidence_paths list (node-id chains),
         and the confidence pinned by the cascade stage.
-
-    Implementation requirements
-    ---------------------------
-    * All Cypher MUST be parameterized — pass `subject_id`, `predicate`,
-      `object_id` through `session.run(..., key=value)` keyword args.
-      f-string interpolation of any claim component into a Cypher string
-      is a test failure (see `test_verify_uses_parameterized_cypher`).
-    * The relationship-type filter cannot be a parameter in vanilla
-      Cypher; you may template-substitute the predicate string ONLY
-      after validating it is a known relationship type (e.g., it appears
-      in SCHEMA_CONSTRAINTS or equals one of the known type names). The
-      claim's subject/object ids must still flow through `$param` slots.
     """
     subject_id, predicate, object_id = claim
 
-    # TODO — Stage 1: direct existence check.
-    #
-    # For the "type" predicate, this is the reflexive case (subject_id ==
-    # object_id), or equivalently a depth-0 SUBCLASS_OF traversal.
-    # For relationship predicates (USES_INGREDIENT, OF_CUISINE,
-    # BY_AUTHOR, REQUIRES_TECHNIQUE), this is a MATCH on the directed
-    # edge between the two :Entity nodes with the matching ids.
-    # If the edge exists, return:
-    #   Verdict("supported", [(subject_id, object_id)], 1.0)
+    # ------------------------------------------------------------------ #
+    # Stage 1 — Direct EXISTS                                              #
+    # ------------------------------------------------------------------ #
+    if predicate == "type":
+        # الحالة الانعكاسية: subject_id == object_id مباشرة
+        if subject_id == object_id:
+            return Verdict("supported", [(subject_id, object_id)], 1.0)
 
-    # TODO — Stage 2: hierarchical entailment via [:SUBCLASS_OF*0..].
-    #
-    # Only relevant for the "type" predicate (the SUBCLASS_OF hierarchy
-    # encodes is-a relations; recipe-level edges do not have a hierarchy
-    # in this fixture). If the subject reaches the object along a path
-    # of one or more SUBCLASS_OF hops, the claim is entailed (not
-    # directly asserted but logically implied). Build the evidence path
-    # from the actual node ids visited in the chain. Return:
-    #   Verdict("entailed", [tuple_of_ids_along_chain], 0.7)
-    #
-    # Note: Stage 1 already covered the depth-0 case. Stage 2 must look
-    # for depth >= 1, so the entailed-only label is distinguishable from
-    # supported.
+        # أو depth-0 عبر SUBCLASS_OF*0..0
+        with driver.session() as session:
+            result = session.run(
+                """
+                MATCH (h:Entity {id: $subject_id})-[:SUBCLASS_OF*0..0]->(t:Entity {id: $object_id})
+                RETURN h.id AS h, t.id AS t LIMIT 1
+                """,
+                subject_id=subject_id,
+                object_id=object_id,
+            )
+            row = result.single()
+            if row:
+                return Verdict("supported", [(subject_id, object_id)], 1.0)
 
-    # TODO — Stage 3: domain/range violation detection.
-    #
-    # Look up `predicate` in SCHEMA_CONSTRAINTS. If present, fetch the
-    # actual labels of the subject and object nodes (you may use the
-    # course-provided `_labels_of` helper). If either side's label does
-    # NOT match the expected label, the claim is structurally impossible
-    # — return:
-    #   Verdict("contradicted", [(subject_id, object_id)], 0.8)
-    #
-    # If the predicate is not in SCHEMA_CONSTRAINTS (e.g., "type"), skip
-    # this stage and proceed to Stage 4.
+    elif predicate in SCHEMA_CONSTRAINTS:
+        # التحقق من وجود العلاقة المباشرة في الجراف
+        # predicate آمن لأنه تم التحقق منه عبر SCHEMA_CONSTRAINTS
+        query = (
+            "MATCH (h:Entity {id: $subject_id})"
+            f"-[:{predicate}]->"
+            "(t:Entity {id: $object_id}) "
+            "RETURN h.id AS h, t.id AS t LIMIT 1"
+        )
+        with driver.session() as session:
+            result = session.run(
+                query,
+                subject_id=subject_id,
+                object_id=object_id,
+            )
+            row = result.single()
+            if row:
+                return Verdict("supported", [(subject_id, object_id)], 1.0)
 
-    # TODO — Stage 4: abstain. None of the prior stages fired.
-    #
-    #   return Verdict("unsupported", [], 0.5)
+    # ------------------------------------------------------------------ #
+    # Stage 2 — Hierarchical entailment via [:SUBCLASS_OF*1..]            #
+    # (للـ type فقط — depth >= 1)                                         #
+    # ------------------------------------------------------------------ #
+    if predicate == "type":
+        with driver.session() as session:
+            result = session.run(
+                """
+                MATCH path = (h:Entity {id: $subject_id})-[:SUBCLASS_OF*1..]->(t:Entity {id: $object_id})
+                RETURN [n IN nodes(path) | n.id] AS chain LIMIT 1
+                """,
+                subject_id=subject_id,
+                object_id=object_id,
+            )
+            row = result.single()
+            if row:
+                chain = tuple(row["chain"])
+                return Verdict("entailed", [chain], 0.7)
 
-    raise NotImplementedError(
-        "verify_claim is not yet implemented — see the cascade docstring "
-        "and Stretch Tue page."
-    )
+    # ------------------------------------------------------------------ #
+    # Stage 3 — Domain/range contradiction                                 #
+    # (تخطي للـ type — ليس في SCHEMA_CONSTRAINTS)                         #
+    # ------------------------------------------------------------------ #
+    if predicate in SCHEMA_CONSTRAINTS:
+        expected_src_label, expected_tgt_label = SCHEMA_CONSTRAINTS[predicate]
+
+        subject_labels = _labels_of(driver, subject_id)
+        object_labels  = _labels_of(driver, object_id)
+
+        subject_ok = expected_src_label in subject_labels
+        object_ok  = expected_tgt_label in object_labels
+
+        if not subject_ok or not object_ok:
+            return Verdict("contradicted", [(subject_id, object_id)], 0.8)
+
+    # ------------------------------------------------------------------ #
+    # Stage 4 — Abstain (open-world assumption)                           #
+    # ------------------------------------------------------------------ #
+    return Verdict("unsupported", [], 0.5)
